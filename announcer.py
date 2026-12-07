@@ -14,16 +14,18 @@ STORES = {
     "Animerch": 19603,
     "Arcane Forge": 20373,
     "De Tafelridder": 9276,
+    "Douze No12": 11705,
     "Friends & Foes": 4783,
     "ITSMAXTOYS": 20306,
     "Kai of Cards": 4459,
     "Labyrinth": 19493,
-    "Livingstone Coffee": 20151,
+    "Livingstone Coffee": 5251,
     "Made-up Rules": 19253,
     "Playourgames Uden": 7828,
     "Side7": 8126,
     "Spelkwartier": 4109,
-    "Spel en Meer": 4115
+    "Spel en Meer": 4115,
+    "The Joker": 20733
 }
 
 HEADERS = {
@@ -118,6 +120,41 @@ def post_to_discord(store_name: str, t: dict) -> None:
     r.raise_for_status()
     time.sleep(1)
 
+def post_new_events_to_discord(store_name: str, events: list[dict]) -> None:
+    """Post all new events of one store as a single message (split only if too long)."""
+    if len(events) == 1:
+        post_to_discord(store_name, events[0])
+        return
+
+    lines = []
+    for t in sorted(events, key=lambda x: x["start"]):
+        ts = int(t["start"].timestamp())
+        label = t["name"] or f"Tournament {t['id']}"
+        details = []
+        if t["players"] is not None and t["cap"]:
+            details.append(f"{t['players']}/{t['cap']}")
+        if t["entry"]:
+            details.append(t["entry"])
+        extra = " · " + " · ".join(details) if details else ""
+        lines.append(f"<t:{ts}:f> · [{label}]({t['url']}){extra}")
+
+    # An embed description holds at most 4096 characters, so split very long lists
+    chunks, current = [], ""
+    for line in lines:
+        if len(current) + len(line) + 1 > 4000:
+            chunks.append(current)
+            current = ""
+        current += line + "\n"
+    chunks.append(current)
+
+    for i, chunk in enumerate(chunks):
+        title = f"{len(events)} new tournaments from {store_name}"
+        if i > 0:
+            title += " (cont.)"
+        r = httpx.post(WEBHOOK_URL, json={"embeds": [{"title": title, "description": chunk}]}, timeout=10)
+        r.raise_for_status()
+        time.sleep(1)
+
 def announce_store(store_name: str) -> None:
     if store_name not in STORES:
         print(f"Unknown store '{store_name}'. Known stores: {', '.join(STORES)}")
@@ -163,7 +200,9 @@ def announce_store(store_name: str) -> None:
 def post_all_to_discord() -> None:
     conn = init_db()
     now = datetime.now(timezone.utc)
-    embeds = []
+    today = datetime.now().strftime("%d-%m-%Y")  # European notation, local time
+    embeds = [{"title": f"Upcoming Cyberpunk TCG events - {today}"}]
+    empty_stores = []
 
     for store_name, hub_id in STORES.items():
         rows = conn.execute(
@@ -189,7 +228,7 @@ def post_all_to_discord() -> None:
             lines.append(f"<t:{ts}:f> · {link}{extra}")
 
         if not lines:
-            embeds.append({"title": store_name, "description": "No upcoming events"})
+            empty_stores.append(store_name)
             continue
 
         # An embed description holds at most 4096 characters, so split long lists
@@ -204,6 +243,9 @@ def post_all_to_discord() -> None:
         for i, chunk in enumerate(chunks):
             title = store_name if i == 0 else f"{store_name} (cont.)"
             embeds.append({"title": title, "description": chunk})
+
+    if empty_stores:
+        embeds.append({"description": "**Stores with no events planned:** " + ", ".join(empty_stores)})
 
     for embed in embeds:
         r = httpx.post(WEBHOOK_URL, json={"embeds": [embed]}, timeout=10)
@@ -266,7 +308,7 @@ def remove_tournament(tournament_id: str) -> None:
     print(f"Removed #{tournament_id}: {row[0] or '(name not stored)'}")
 
 # MAIN
-def main() -> None:
+def main(post: bool = True) -> None:
     conn = init_db()
     for store_name, hub_id in STORES.items():
         try:
@@ -281,6 +323,7 @@ def main() -> None:
             "SELECT 1 FROM seeded WHERE hub_id = ?", (hub_id,)
         ).fetchone() is None
 
+        new_events = []
         for t in tournaments:
             seen = conn.execute(
                 "SELECT 1 FROM seen WHERE hub_id = ? AND tournament_id = ?",
@@ -293,21 +336,28 @@ def main() -> None:
                     (t["name"], t["start"].isoformat(), t["url"],
                      t["players"], t["cap"], t["entry"], hub_id, t["id"]),
                 )
-                conn.commit()
-                continue
-            if not first_time:
+            else:
+                new_events.append(t)
+        conn.commit()
+
+        if new_events and not first_time:
+            if post:
                 try:
-                    post_to_discord(store_name, t)
+                    post_new_events_to_discord(store_name, new_events)
                 except Exception as e:
-                    print(f"[{store_name}] post failed for #{t['id']}: {e}")
-                    continue  # not saved, so it is retried on the next run
+                    print(f"[{store_name}] post failed for {len(new_events)} new event(s): {e}")
+                    new_events = []  # not saved, so they are retried on the next run
+            else:
+                print(f"[{store_name}] {len(new_events)} new event(s) stored without posting")
+
+        for t in new_events:
             conn.execute(
                 "INSERT INTO seen (hub_id, tournament_id, name, start, url, players, cap, entry) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (hub_id, t["id"], t["name"], t["start"].isoformat(), t["url"],
                  t["players"], t["cap"], t["entry"]),
             )
-            conn.commit()
+        conn.commit()
 
         conn.execute("INSERT OR IGNORE INTO seeded (hub_id) VALUES (?)", (hub_id,))
         conn.commit()
@@ -319,6 +369,8 @@ if __name__ == "__main__":
         show_db(include_past=True)
     elif "--show" in sys.argv:
         show_db()
+    elif "--sync" in sys.argv:
+        main(post=False)
     elif "--post-all" in sys.argv or "--post-upcoming" in sys.argv:
         post_all_to_discord()
     elif "--announce" in sys.argv:
